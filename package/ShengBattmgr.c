@@ -7,7 +7,8 @@
  * counter 15 (uAh), cycle count 16, full design 17 (uAh), full 18 (uAh), model 19 (a string), time to full 20 (s), time to empty 21 (s).
  * USB: online 0, voltage now 1 (uV), voltage max 2, current now 3 (uA), current max 4, input current limit 5, type 6, adapter type 7.
  * Board: battery authenticated 3, adapter type 7, PD adapter authenticated 0x18, input suspended 0x2a, adapter watts 0x33, smart_chg
- * 0x70, the fuel gauges 0x8a/0x8b and 0xa6/0xa7, second cell authenticated 0xa5. */
+ * 0x70, the fuel gauges 0x8a/0x8b and 0xa7/0xa8, second cell authenticated 0xa6 (OS4.0.4.0.XNXCNXM numbering; IDs from 0xa5 onward
+ * shifted by one versus OS4.0.24, verified in qti_battery_charger.ko). */
 static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmStatus] = {SHENG_BATTMGR_OP_BATTERY_GET, 0, 0},
     [BmPresent] = {SHENG_BATTMGR_OP_BATTERY_GET, 2, 0},
@@ -25,8 +26,8 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     /* the fuel gauges: remaining and full charge of each (mAh) */
     [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8a, 0},
     [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8b, 0},
-    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 0},
-    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},
+    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},
+    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa8, 0},
     [BmFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 18, 1},
     [BmDesign] = {SHENG_BATTMGR_OP_BATTERY_GET, 17, 1},
     [BmCycles] = {SHENG_BATTMGR_OP_BATTERY_GET, 16, 1},
@@ -40,7 +41,7 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 0x33, 0},
     [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 0x18, 0},
     [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},
-    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},
+    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 1},
     [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_INPUT_SUSPEND, 0},
     [BmSmartChg] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_SMART_CHG, 0},
     [BmHealth] = {SHENG_BATTMGR_OP_BATTERY_GET, 1, 1},
