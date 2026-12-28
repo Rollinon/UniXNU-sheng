@@ -21,15 +21,34 @@ static const uint8_t gauge_key[32] = {
     0x45,0xf0,0xf5,0xa0,0x23,0xb0,0x9a,0x74,0x37,0xd9,0xb8,0x5a,0x6e,0xa2,0x03,0x35,
     0x39,0x32,0x1d,0x54,0x37,0xb9,0x54,0x3f,0x3f,0x22,0x92,0xe0,0xc9,0x66,0xd6,0x75
 };
-static const uint8_t adapter_key[32] = {
-    0x5c,0x4d,0x41,0x79,0xda,0x15,0x01,0xed,0x11,0x74,0x74,0x92,0xe2,0x60,0x83,0xd9,
-    0x6b,0x8f,0xbc,0x73,0xc8,0x2e,0x7b,0xdf,0x5d,0x32,0x55,0xc2,0xa0,0x36,0xa1,0xdc
+static const char *const session_seeds[10] = {
+    "d6e9770506c7f5f4df7a40008c7467b8", "09604eb9ad37e17bd6b2a4f2a3515984",
+    "f6295ce3bde8678c9ffeab616098aba0", "ae0c8ee9b05ba233799badcb9fa22b41",
+    "56b7470c9d6f22ca003e40326fa77eb5", "6019b457cd77fd5fedffdc3d0ed06106",
+    "09e47c32760fb2facfc5843df0716465", "a601934c1403bfd955ebd77f509ba17f",
+    "3e02b44e19dc24f438e62f026ade4aa7", "343d6b41b900beb4c8bf0e8fa7df8c13"
 };
+static const char *const adapter_keys[10] = {
+    "5c4d4179da1501ed11747492e26083d96b8fbc73c82e7bdf5d3255c2a036a1dc",
+    "4554ea907fc3250d2078bd6277d6cf0cb823e62258d087378af29c466b101026",
+    "83d30625cb0f7ce6d49649ff4cfcf9cebe62469b57e31ba62d01de2810ff621a",
+    "a1447305166b4a786df5ddd707a8360a7328ced7038487607fa21128a15d1864",
+    "e4fb00afd15186af1a44502005d3d1b0b1e9d1a636a51c26349422e7dbadc273",
+    "46b8cae9a46a3254ee551282cf07b7bb6b2ef12bf615463c239bb63b984e42a9",
+    "eaf45b6ff3ccce769e82bd0b007b69c406a66b98f427a2bbe455d1ffcb1ecdcc",
+    "e787db568b7d704d29cc50a2bb1e971f6f1fd7fe9604deb4d4a1a7a72c63ff42",
+    "b5f704a75d0db54a0b5e731779949b321105adc9d5c0858c50efc9bf92892cf4",
+    "df47cc3249833bdefeb4a04a257489fc7500d827b2b66b2689bded7ffe49465e"
+};
+static unsigned nibble(char c) {return c <= '9' ? (unsigned)(c - '0') : (unsigned)(c - 'a' + 10);}
+static void unhex(uint8_t *out, const char *hex, unsigned count) {
+    for (unsigned i = 0; i < count; ++i) out[i] = (uint8_t)(nibble(hex[2*i]) << 4 | nibble(hex[2*i+1]));
+}
 struct firmware {
     uint8_t gauge_challenge[2][32], adapter_challenge[16];
     uint32_t gauges, verified, pd_verified, vdm;
+    unsigned seed_index, step, first_pdo2_step, first_host_step, first_svid_step;
     int corrupt, non_xiaomi, svid_zeros, pdo2_zeros, host_role_seen, require_host_for_svid, svid_stale;
-    unsigned step, first_pdo2_step, first_host_step, first_svid_step;
 };
 static unsigned answer(struct firmware *f, const uint8_t *request, unsigned bytes, uint8_t *reply) {
     const uint32_t opcode=word(request+8), property=word(request+(bytes==24?16:12));
@@ -40,8 +59,16 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
         else if (property>=0x0d && property<=0x11) {
             if (!f->non_xiaomi) f->vdm=property-0x0c;
             if (property==0x10) {
-                const uint8_t seed_wire[16]={0x05,0x77,0xe9,0xd6,0xf4,0xf5,0xc7,0x06,0x00,0x40,0x7a,0xdf,0xb8,0x67,0x74,0x8c};
-                require(!memcmp(request+16,seed_wire,16),"MiPPS session seed word order differs from Linux");
+                unsigned matched=10;
+                for (unsigned i=0;i<10;i++) {
+                    uint8_t seed[16], wire[16];
+                    unhex(seed,session_seeds[i],16);
+                    for (unsigned j=0;j<16;j+=4)
+                        for (unsigned k=0;k<4;k++) wire[j+k]=seed[j+3-k];
+                    if (!memcmp(request+16,wire,16)) matched=i;
+                }
+                require(matched<10,"MiPPS session seed word order differs from Linux");
+                f->seed_index=matched;
             }
             if (property==0x11)
                 for (unsigned i=0;i<16;i++) f->adapter_challenge[i]=request[16+(i&~3u)+3-(i&3u)];
@@ -57,7 +84,9 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
         uint8_t message[20], digest[32];
         memcpy(message,f->adapter_challenge,16);
         memcpy(message+16,"\x12\x34\x56\x78",4);
-        hmac(adapter_key,32,message,20,digest);
+        uint8_t key[32];
+        unhex(key,adapter_keys[f->seed_index],32);
+        hmac(key,32,message,20,digest);
         if (f->corrupt) digest[0]^=1;
         for (unsigned i=0;i<16;i++) reply[16+i]=digest[(i&~3u)+3-(i&3u)];
         return 32;
@@ -81,7 +110,7 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
 }
 static void complete(ShengChargeAuth *a, struct firmware *f, uint64_t *time) {
     unsigned guard=0; uint64_t now=*time;
-    while (a->state!=ChargeDone && a->state!=ChargeFailed && guard++<1500) {
+    while (a->state!=ChargeDone && a->state!=ChargeFailed && guard++<4000) {
         uint8_t request[52], reply[52];
         if (a->state==ChargeHostRole) {
             if (!f->first_host_step) f->first_host_step=++f->step;
@@ -98,7 +127,7 @@ static void complete(ShengChargeAuth *a, struct firmware *f, uint64_t *time) {
         }
         require(sheng_charge_auth_receive(a,reply,n,now),"Authentication reply was not accepted");
     }
-    require(guard<1500 && f->gauges==3,"Fuel-gauge authentication did not complete");
+    require(guard<4000 && f->gauges==3,"Fuel-gauge authentication did not complete");
     require(f->pd_verified==(uint32_t)(!f->corrupt && !f->non_xiaomi) && f->verified==f->pd_verified,
             "Adapter authentication published an incorrect verification result");
     require(a->state==(uint32_t)((f->corrupt || (f->non_xiaomi && a->svid_fallback))?ChargeFailed:ChargeDone),
@@ -470,11 +499,67 @@ static void sharkywoa_parity(void) {
         require(a.fg1_late_done && (a.gauge_verified & 3u) == 3u, "Late FG1 retry did not verify FG1");
     }
 }
+static void vdm_retry_and_diagnostics(void) {
+    ShengChargeAuth a;
+    const ShengChargeCrypto crypto = {random_bytes, hmac};
+    uint8_t request[52], reply[52];
+
+    /* A UVDM exchange that stalls at VDM2 retries directly from VDM1 with a new seed
+     * instead of re-discovering PDO2/SVID, and records the observed 0x1a value. */
+    {
+        struct firmware f = {0};
+        unsigned pdo2_reads = 0, svid_reads = 0, vdm1_writes = 0, max_vdm_retries = 0;
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 8, 0);
+        uint64_t now = 0;
+        for (unsigned g = 0; g < 3000 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
+            if (a.state == ChargeHostRole) a.host_ready = 1;
+            if (a.vdm_retries > max_vdm_retries) max_vdm_retries = a.vdm_retries;
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+            if (op == 0x50 && prop == 0x19) pdo2_reads++;
+            if (op == 0x50 && prop == 0x17) svid_reads++;
+            if (op == 0x51 && prop == 0x0d) vdm1_writes++;
+            unsigned rn = answer(&f, request, n, reply);
+            if (a.state == ChargeVdmState && op == 0x50 && prop == 0x1a) store(reply + 16, 0);
+            require(sheng_charge_auth_receive(&a, reply, rn, now), "stalled VDM reply rejected");
+        }
+        require(vdm1_writes >= 10 && max_vdm_retries >= 3 && a.vdm_seen == 0 &&
+                a.vdm_polls > 0 && a.vdm_seen_mask == 1u && a.state == ChargeFailed,
+                "Stalled UVDM did not retry directly, record 0x1a diagnostics or terminate cleanly");
+        require(pdo2_reads <= 4 && svid_reads <= 5,
+                "Direct VDM retries unnecessarily re-discovered PDO2/SVID");
+    }
+    /* After two stalled exchanges, the third direct VDM retry succeeds. */
+    {
+        struct firmware f = {0};
+        unsigned vdm1_writes = 0;
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 8, 0);
+        uint64_t now = 0;
+        for (unsigned g = 0; g < 900 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
+            if (a.state == ChargeHostRole) a.host_ready = 1;
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+            if (op == 0x51 && prop == 0x0d) vdm1_writes++;
+            unsigned rn = answer(&f, request, n, reply);
+            if (a.state == ChargeVdmState && op == 0x50 && prop == 0x1a && vdm1_writes < 3) store(reply + 16, 0);
+            require(sheng_charge_auth_receive(&a, reply, rn, now), "recovering VDM reply rejected");
+        }
+        require(vdm1_writes == 3 && a.vdm_retries == 2 && a.adapter_verified == 1 && a.state == ChargeDone,
+                "MiPPS did not recover on the third direct VDM attempt");
+    }
+}
 int main(void) {
     struct firmware authentic={.require_host_for_svid=1}, mismatch={.corrupt=1, .require_host_for_svid=1}, standard_pps={.non_xiaomi=1};
     run(&authentic); run(&mismatch); run(&standard_pps);
     reconnect();
     delayed_svid_and_throttle();
     sharkywoa_parity();
-    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle and SharkyWoA 1:1 parity");
+    vdm_retry_and_diagnostics();
+    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle, direct VDM retry and SharkyWoA 1:1 parity");
 }

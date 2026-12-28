@@ -21,6 +21,8 @@ enum {
     VdmReadDigestDelayMs = 500,
     AdapterIdRetryMs = 100,
     AdapterIdMaxTries = 15,
+    VdmMaxRetries = 3,
+    VdmRetryWaitMs = 300,
     MippsMaxAttempts = 3,
     MippsRetryMs = 1000
 };
@@ -133,6 +135,21 @@ static void failure(ShengChargeAuth *a, int result, uint64_t now) {
     }
     if (a->state == ChargeVdmWrite || a->state == ChargeVdmState ||
         a->state == ChargeVdmDigest || a->state == ChargeAdapterId) {
+        /* SharkyWoA/PR #193: a failed UVDM exchange is retried directly from VDM1 with a
+         * fresh session seed instead of dropping PDO2 and re-discovering the SVID. */
+        if (a->vdm_retries < VdmMaxRetries) {
+            a->vdm_retries++;
+            a->retries++;
+            a->tries = 0;
+            a->id_tries = 0;
+            a->seed_index = (uint8_t)((a->seed_index + 1) % 10);
+            a->vdm_command = 1;
+            a->state = ChargeVdmWrite;
+            a->due_ms = now + VdmRetryWaitMs;
+            memset(a->challenge, 0, sizeof a->challenge);
+            memset(a->expected, 0, sizeof a->expected);
+            return;
+        }
         retry_mipps_or_diag(a, result, now);
         return;
     }
@@ -376,6 +393,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
                  * out MiPPS, so proceed with the UVDM handshake and let the adapter answer. */
                 if (value != 0x2717) a->svid_fallback = 1;
                 uint8_t seed; a->crypto.random(&seed, 1); a->seed_index = seed % 10;
+                a->vdm_retries = 0;
                 a->vdm_command = 1; a->state = ChargeVdmWrite;
             }
         }
@@ -385,6 +403,9 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         a->due_ms = now;
         break;
     case ChargeVdmState:
+        a->vdm_polls++;
+        a->vdm_seen = (int32_t)value;
+        a->vdm_seen_mask |= value < 32 ? (1u << value) : 0x80000000u;
         if (value == a->vdm_command) vdm_next(a, now);
         else if (now >= a->deadline_ms) failure(a, -60, now);
         else a->due_ms = now + VdmPollIntervalMs;

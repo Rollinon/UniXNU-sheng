@@ -81,6 +81,10 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 // BmSmartChg read-back low nibble; [14] limit sets | tries << 8 | port type << 16, [15] last limit result
 extern "C" {volatile int32_t native_charger_stats[16];}
 extern "C" {volatile int32_t native_charger_auth_stats[32];}
+// UVDM state-machine telemetry: [0] vdm_command, [1] last 0x1a value, [2] 0x1a poll count,
+// [3] bitmask of distinct 0x1a values seen (bit 31 for out-of-range), [4] direct VDM retries,
+// [5] session seed index, [6] mipps attempts, [7] reserved.
+extern "C" {volatile int32_t native_charge_vdm_diag[8];}
 // Charging thermal controller telemetry (ShengAdc5Gen3.h + ShengChargeThermal.h):
 // [0] flags (bit 0 enabled, 1 adc5 ready, 2 active, 3 fallback, 4 usb_hot; bits 8..9 profile; bits 10..11 jeita;
 //            bits 12..15 applied_level; bits 16..19 adc5 probe code; bits 20..27 adc5 valid_mask),
@@ -797,6 +801,13 @@ class ShengBattery : public IOPMPowerSource {
         native_charger_auth_stats[13] = (int32_t)auth.diagnostic_valid;
         for (unsigned i = 0; i < ChargeDiagnosticCount; ++i)
             native_charger_auth_stats[14+i] = (auth.diagnostic_valid >> i) & 1 ? auth.diagnostic[i] : -1;
+        native_charge_vdm_diag[0] = (int32_t)auth.vdm_command;
+        native_charge_vdm_diag[1] = auth.vdm_seen;
+        native_charge_vdm_diag[2] = (int32_t)auth.vdm_polls;
+        native_charge_vdm_diag[3] = (int32_t)auth.vdm_seen_mask;
+        native_charge_vdm_diag[4] = (int32_t)auth.vdm_retries;
+        native_charge_vdm_diag[5] = (int32_t)auth.seed_index;
+        native_charge_vdm_diag[6] = (int32_t)auth.mipps_attempts;
         recordChargeThermalStats();
     }
     void handle(int result) {
