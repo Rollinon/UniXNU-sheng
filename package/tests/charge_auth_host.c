@@ -28,7 +28,7 @@ static const uint8_t adapter_key[32] = {
 struct firmware {
     uint8_t gauge_challenge[2][32], adapter_challenge[16];
     uint32_t gauges, verified, pd_verified, vdm;
-    int corrupt, non_xiaomi, svid_zeros, pdo2_zeros, host_role_seen, require_host_for_svid;
+    int corrupt, non_xiaomi, svid_zeros, pdo2_zeros, host_role_seen, require_host_for_svid, svid_stale;
     unsigned step, first_pdo2_step, first_host_step, first_svid_step;
 };
 static unsigned answer(struct firmware *f, const uint8_t *request, unsigned bytes, uint8_t *reply) {
@@ -36,9 +36,9 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
     memset(reply,0,52); store(reply,32778); store(reply+4,1); store(reply+8,opcode); store(reply+12,property);
     if (opcode==0x51) {
         if (property==1) memcpy(f->gauge_challenge[request[48]],request+16,32);
-        else if (property==3 || property==0xa5) f->gauges|=property==3?1:2;
+        else if (property==3 || property==0xa6) f->gauges|=property==3?1:2;
         else if (property>=0x0d && property<=0x11) {
-            f->vdm=property-0x0c;
+            if (!f->non_xiaomi) f->vdm=property-0x0c;
             if (property==0x10) {
                 const uint8_t seed_wire[16]={0x05,0x77,0xe9,0xd6,0xf4,0xf5,0xc7,0x06,0x00,0x40,0x7a,0xdf,0xb8,0x67,0x74,0x8c};
                 require(!memcmp(request+16,seed_wire,16),"MiPPS session seed word order differs from Linux");
@@ -64,11 +64,12 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
     }
     uint32_t value=0;
     if (property==3) value=f->gauges&1;
-    else if (property==0xa5) value=(f->gauges>>1)&1;
+    else if (property==0xa6) value=(f->gauges>>1)&1;
     else if (property==0x17) {
         if (!f->first_svid_step) f->first_svid_step=++f->step;
         if (f->require_host_for_svid && !f->host_role_seen) value=0;
         else if (f->svid_zeros>0) {f->svid_zeros--; value=0;}
+        else if (f->svid_stale>0) {f->svid_stale--; value=0x69258;}
         else value=f->non_xiaomi?0x8086:0x2717;
     } else if (property==0x19) {
         if (!f->first_pdo2_step) f->first_pdo2_step=++f->step;
@@ -80,7 +81,7 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
 }
 static void complete(ShengChargeAuth *a, struct firmware *f, uint64_t *time) {
     unsigned guard=0; uint64_t now=*time;
-    while (a->state!=ChargeDone && a->state!=ChargeFailed && guard++<500) {
+    while (a->state!=ChargeDone && a->state!=ChargeFailed && guard++<1500) {
         uint8_t request[52], reply[52];
         if (a->state==ChargeHostRole) {
             if (!f->first_host_step) f->first_host_step=++f->step;
@@ -91,16 +92,17 @@ static void complete(ShengChargeAuth *a, struct firmware *f, uint64_t *time) {
         if (!bytes) {now++; continue;}
         unsigned n=answer(f,request,bytes,reply);
         if (guard==1) {
-            store(reply+12,0xa5);
+            store(reply+12,0xa6);
             require(!sheng_charge_auth_receive(a,reply,n,now) && a->pending,"Unrelated GLINK answer consumed the authentication request");
             store(reply+12,3);
         }
         require(sheng_charge_auth_receive(a,reply,n,now),"Authentication reply was not accepted");
     }
-    require(guard<500 && f->gauges==3,"Fuel-gauge authentication did not complete");
+    require(guard<1500 && f->gauges==3,"Fuel-gauge authentication did not complete");
     require(f->pd_verified==(uint32_t)(!f->corrupt && !f->non_xiaomi) && f->verified==f->pd_verified,
             "Adapter authentication published an incorrect verification result");
-    require(a->state==(uint32_t)(f->corrupt?ChargeFailed:ChargeDone),"Authentication did not reach its expected final state");
+    require(a->state==(uint32_t)((f->corrupt || (f->non_xiaomi && a->svid_fallback))?ChargeFailed:ChargeDone),
+            "Authentication did not reach its expected final state");
     *time=now;
 }
 static void run(struct firmware *f) {
@@ -257,6 +259,22 @@ static void delayed_svid_and_throttle(void) {
     complete(&a,&no_svid,&now);
     require(no_svid.host_role_seen && !a.adapter_verified && a.retries==5 && a.state==ChargeDone,
             "Permanent SVID=0 did not stop cleanly after 5 retries");
+    // Stale non-Xiaomi SVID right after the DFP role swap must be re-read before VDM.
+    struct firmware stale_svid={.svid_stale=2, .require_host_for_svid=1};
+    sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,8,0);
+    now=0;
+    complete(&a,&stale_svid,&now);
+    require(stale_svid.host_role_seen && stale_svid.svid_stale==0 && a.adapter_verified==1 &&
+            !a.svid_fallback && a.svid_stale_tries==2 && a.state==ChargeDone,
+            "Stale SVID 0x69258 did not converge to MiPPS after re-reads");
+    // A non-Xiaomi adapter that never answers UVDM after the stale-SVID window fails without verification.
+    struct firmware wrong_svid={.non_xiaomi=1, .require_host_for_svid=1};
+    sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,8,0);
+    now=0;
+    complete(&a,&wrong_svid,&now);
+    require(wrong_svid.host_role_seen && a.svid_fallback==1 && !a.adapter_verified &&
+            a.state==ChargeFailed && wrong_svid.pd_verified==0,
+            "Non-Xiaomi adapter fallback published verification or skipped failure");
 }
 static void sharkywoa_parity(void) {
     ShengChargeAuth a;
@@ -280,7 +298,7 @@ static void sharkywoa_parity(void) {
             if (op == 0x51 && prop >= 0x0d && prop <= 0x11) saw_vdm = 1;
             memset(reply, 0, sizeof reply);
             store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
-            if (op == 0x50 && (prop == 3 || prop == 0xa5 || prop == 0x18 || prop == 0x2b)) store(reply + 16, 1);
+            if (op == 0x50 && (prop == 3 || prop == 0xa6 || prop == 0x18 || prop == 0x2b)) store(reply + 16, 1);
             require(sheng_charge_auth_receive(&a, reply, 24, now), "already-verified reply rejected");
         }
         require(saw_pd_ver && saw_fastchg && !saw_pdo2 && !saw_vdm && a.adapter_verified == 1 && a.state == ChargeDone,
@@ -301,7 +319,7 @@ static void sharkywoa_parity(void) {
             if (a.state == ChargeAdapterCheck && prop == 0x19 && op == 0x50) {saw_pdo2 = 1; break;}
             memset(reply, 0, sizeof reply);
             store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
-            if (op == 0x50 && (prop == 3 || prop == 0xa5 || prop == 0x18)) store(reply + 16, 1);
+            if (op == 0x50 && (prop == 3 || prop == 0xa6 || prop == 0x18)) store(reply + 16, 1);
             sheng_charge_auth_receive(&a, reply, 24, now);
         }
         require(saw_pdo2, "PD_VERIFIED=1 && FASTCHGMODE=0 did not proceed to PDO2");
@@ -328,7 +346,7 @@ static void sharkywoa_parity(void) {
             if (prop == 0x17 && op == 0x50 && a.state == ChargeAdapterCheck) {saw_svid = 1; break;}
             memset(reply, 0, sizeof reply);
             store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
-            if (op == 0x50 && (prop == 3 || prop == 0xa5)) store(reply + 16, 1);
+            if (op == 0x50 && (prop == 3 || prop == 0xa6)) store(reply + 16, 1);
             else if (op == 0x50 && prop == 0x19) store(reply + 16, 0x2d12c);
             sheng_charge_auth_receive(&a, reply, 24, now);
         }

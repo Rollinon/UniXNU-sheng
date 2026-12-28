@@ -12,6 +12,8 @@ enum {
     HostRoleTimeoutMs = 3000,
     HostRoleSettleMs = 200,
     Pdo2SvidRetryMs = 500,
+    SvidStaleRetryMs = 500,
+    SvidStaleMaxTries = 4,
     Pdo2ReprobeBaseMs = 15000,
     Pdo2MaxReprobes = 3,
     VdmPollIntervalMs = 20,
@@ -352,6 +354,8 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
             } else {
                 a->pdo2_reprobes = 0;
                 a->pdo2_reprobe_due_ms = 0;
+                a->svid_stale_tries = 0;
+                a->svid_fallback = 0;
                 a->state = ChargeHostRole; a->host_ready = 0; a->deadline_ms = now + HostRoleTimeoutMs;
             }
         } else {
@@ -361,8 +365,16 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
             }
             a->diagnostic[ChargeAdapterSvid] = (int32_t)value; a->diagnostic_valid |= 1u << ChargeAdapterSvid;
             a->tries = 0;
-            if (value != 0x2717) diagnostics(a, 0);
-            else {
+            if (value == 0) {
+                diagnostics(a, 0);
+            } else if (value != 0x2717 && a->svid_stale_tries < SvidStaleMaxTries) {
+                /* sheng ADSP may keep returning a stale SVID (e.g. 0x69258) right after the
+                 * DFP role swap; re-read before deciding the adapter is not Xiaomi. */
+                a->svid_stale_tries++; a->retries++; a->due_ms = now + SvidStaleRetryMs;
+            } else {
+                /* Armbian xiaomi-mipps-auth on sheng: a stale non-Xiaomi SVID does not rule
+                 * out MiPPS, so proceed with the UVDM handshake and let the adapter answer. */
+                if (value != 0x2717) a->svid_fallback = 1;
                 uint8_t seed; a->crypto.random(&seed, 1); a->seed_index = seed % 10;
                 a->vdm_command = 1; a->state = ChargeVdmWrite;
             }
